@@ -826,13 +826,14 @@ class Telegram:
             self._call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": toast})
 
     def _pair_bt(self, chat: str, tv, ctx: Ctx) -> str:
-        """🔊: connected or paired already -> says so; else pairs in the background (~20 s) and reports."""
+        """🔊: connected already -> says so; else pairs in the background (~20 s; paired but not connected: forgets
+        it first, ~30 s) and reports."""
         name, L = tv.bt, ctx.L
         state = tv.bt_state(name)
         if state is None:
             return L.t("tv_none") + " ✗"
-        if state != "none":
-            return L.t("tv_bt_on" if state == "connected" else "tv_bt_paired", n=name)
+        if state == "connected":
+            return L.t("tv_bt_on", n=name)
 
         def pair() -> None:
             result = tv.pair_bt(name)
@@ -840,7 +841,7 @@ class Telegram:
             self.reply(chat, lambda L: L.t({"connected": "tv_bt_ok", "paired": "tv_bt_paired",
                                             "notfound": "tv_bt_notfound"}.get(result, "tv_bt_fail"), n=name))
         threading.Thread(target=pair, daemon=True, name="tv-bt").start()
-        self.reply(chat, lambda L: L.t("tv_bt_start", n=name))
+        self.reply(chat, lambda L: L.t("tv_bt_restart" if state == "paired" else "tv_bt_start", n=name))
         return "🔊 …"
 
     def _handle_widget_query(self, wq: dict, h: BotHandlers) -> None:

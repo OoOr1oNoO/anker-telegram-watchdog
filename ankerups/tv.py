@@ -57,6 +57,11 @@ ADB_IME = "com.android.adbkeyboard/.AdbIME"  # ADBKeyBoard: types any text (inpu
 # TV's own "Add accessory" screen: it scans, OK on the device starts pairing, its dialog asks to confirm
 HOLD = "/data/local/tmp/.hold"  # a held button's files: .p its loop's pid, .c the key, .k kept alive, .r let go
 ADD_ACCESSORY = "com.android.tv.settings/.accessories.AddAccessoryActivity"
+# unpairing has no screen of its own: Settings -> "Remotes & accessories" -> the device -> its last item ("Unpair")
+SETTINGS = "com.android.tv.settings/.MainSettings"
+ACCESSORIES = {"Пульты и аксессуары", "Remotes & accessories", "Remotes & Accessories"}
+LEAVE_SETTINGS = ("for i in 1 2 3 4 5; do dumpsys activity activities | grep -q 'mResumedActivity.*tv.settings/.MainSettings'"
+                  " || break; input keyevent KEYCODE_BACK; sleep 0.7; done")
 UI_DUMP = "rm -f /sdcard/.bt.xml; uiautomator dump /sdcard/.bt.xml >/dev/null 2>&1; cat /sdcard/.bt.xml"
 NODE = re.compile(r'<node [^>]*?text="([^"]*)" resource-id="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"')
 
@@ -220,21 +225,78 @@ class Tv:
             return "none"
         return "connected" if f"mActiveDevice: {addr}" in out else "paired"
 
-    def _ui(self) -> list[tuple[str, str, int, int]]:
-        """The screen's nodes: (text, resource id, x, y of the centre)."""
-        return [(t, r, (int(a) + int(c)) // 2, (int(b) + int(d)) // 2)
-                for t, r, a, b, c, d in NODE.findall(self._shell(UI_DUMP, timeout=20) or "")]
+    def _ui(self, tries: int = 1) -> list[tuple[str, str, int, int, int]]:
+        """The screen's nodes: (text, resource id, x, y of the centre, left edge). The dump fails while the
+        screen changes ("null root node"): tried again up to `tries` times."""
+        for attempt in range(tries):
+            if attempt:
+                time.sleep(1)
+            nodes = [(t, r, (int(a) + int(c)) // 2, (int(b) + int(d)) // 2, int(a))
+                     for t, r, a, b, c, d in NODE.findall(self._shell(UI_DUMP, timeout=20) or "")]
+            if nodes:
+                return nodes
+        return []
+
+    def _rows(self) -> list[str]:
+        """A settings list's rows (their titles, top to bottom; category headers are further left)."""
+        nodes = [(t, left) for t, r, _, _, left in self._ui(tries=4) if r == "android:id/title" and left >= 1240]
+        indent = max((left for _, left in nodes), default=0)
+        return [t for t, left in nodes if left == indent]
+
+    def _keys(self, keys: list[str], pause: float = 1.5) -> None:
+        self._shell("; ".join(f"input keyevent KEYCODE_{k}" for k in keys), timeout=30)
+        time.sleep(pause)
+
+    def unpair_bt(self, name: str) -> bool:
+        """Forget the speaker (this TV connects a paired speaker only when it is paired afresh) through Settings:
+        "Remotes & accessories" -> the device -> its last item -> OK. Back in the app it was in after. ~10 s."""
+        if self._shell(f"am start -S -n {SETTINGS}") is None:
+            return False
+        time.sleep(2)
+        try:
+            rows = self._rows()  # the focus is on the first row
+            row = next((i for i, t in enumerate(rows) if t in ACCESSORIES), None)
+            if row is None:
+                return False
+            self._keys(["DPAD_DOWN"] * row + ["DPAD_CENTER"])
+            rows = self._rows()  # "Add accessory", then the paired devices
+            if name not in rows:
+                return self.bt_state(name) == "none"
+            self._keys(["DPAD_DOWN"] * rows.index(name) + ["DPAD_CENTER"])
+            rows = self._rows()  # rename, unpair (the last one)
+            if not rows:
+                return False
+            self._keys(["DPAD_DOWN"] * (len(rows) - 1) + ["DPAD_CENTER"])
+            actions = [(x, y) for _, r, x, y, _ in self._ui(tries=4) if r.endswith(":id/guidedactions_item_title")]
+            if not actions:
+                return False
+            self._shell("input tap %d %d" % actions[0])  # OK (the focus is on it too: the remote's OK if the tap
+            for attempt in range(8):                       # did not close the dialog)
+                time.sleep(1)
+                if self.bt_state(name) == "none":
+                    return True
+                if attempt == 2 and any(r.endswith(":id/guidedactions_item_title") for _, r, *_ in self._ui()):
+                    self._keys(["DPAD_CENTER"], pause=0)
+            return False
+        finally:
+            self._shell(LEAVE_SETTINGS, timeout=20)
 
     def pair_bt(self, name: str, wait: float = 30) -> str:
         """Pair the speaker (it has to be in pairing mode) through "Add accessory": waits for it in the scan,
         moves the focus onto it, OK, confirms the dialog. "connected" / "paired" when done, "notfound" when
-        the scan did not show it, "failed" otherwise; ~10-20 s."""
-        if self.state(fresh=True) is not True or self._shell(f"am start -n {ADD_ACCESSORY}") is None:
+        the scan did not show it, "failed" otherwise; ~10-20 s. Paired but not connected: forgotten first (this
+        TV does not connect it again otherwise), ~10 s more."""
+        if self.state(fresh=True) is not True:
+            return "failed"
+        if self.bt_state(name) == "paired" and not self.unpair_bt(name):
+            log.warning("TV: could not unpair %s", name)
+            return "failed"
+        if self._shell(f"am start -n {ADD_ACCESSORY}") is None:
             return "failed"
         deadline, titles = time.time() + wait, []
         while time.time() < deadline:
             time.sleep(2)
-            titles = [t for t, r, x, _ in self._ui() if r == "android:id/title" and x > 960]  # the found ones
+            titles = [t for t, r, x, _, _ in self._ui() if r == "android:id/title" and x > 960]  # the found ones
             if name in titles:
                 break
         if name not in titles:
@@ -244,7 +306,7 @@ class Tv:
         self._shell("; ".join(f"input keyevent KEYCODE_{k}" for k in keys), timeout=30)
         for _ in range(10):  # the confirm dialog: its first action is OK (taps work there, not in the list)
             time.sleep(1.5)
-            actions = [(x, y) for _, r, x, y in self._ui() if r.endswith(":id/action_title")]
+            actions = [(x, y) for _, r, x, y, _ in self._ui() if r.endswith(":id/action_title")]
             if actions:
                 self._shell("input tap %d %d" % actions[0])
                 break

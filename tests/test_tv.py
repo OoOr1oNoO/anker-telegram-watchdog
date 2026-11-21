@@ -39,12 +39,40 @@ class FakeTv:
         if "AddAccessoryActivity" in cmd:
             self.screen = "scan"
             return "Starting: Intent\n"
+        if "MainSettings" in cmd and cmd.startswith("am start"):
+            self.screen = "settings"
+            return "Starting: Intent\n"
+        if cmd.startswith("for i in") and "MainSettings" in cmd:  # back out of Settings
+            self.screen = ""
+            return ""
+        if cmd.startswith("input keyevent") and self.screen in ("settings", "accessories", "device"):
+            downs, center = cmd.count("DPAD_DOWN"), "DPAD_CENTER" in cmd
+            nxt = {("settings", 2): "accessories", ("accessories", 2): "device", ("device", 1): "unpair"}
+            if center:
+                self.screen = nxt.get((self.screen, downs), "wrong")
+            return ""
+        if cmd == "input tap 1552 421" and self.screen == "unpair":
+            self.screen, self.bt = "device", ""
+            return ""
         if "uiautomator" in cmd:
             node = '<node index="0" text="{}" resource-id="{}" class="x" bounds="[{},{}][{},{}]" />'
             if self.screen == "scan":
                 return (node.format("Searching…", "android:id/title", 432, 385, 1024, 476)
                         + node.format("TWS", "android:id/title", 1280, 28, 1460, 66)
                         + node.format("Fenda F5060X", "android:id/title", 1280, 157, 1460, 195))
+            title = "android:id/title"
+            if self.screen == "settings":
+                return (node.format("General", title, 1248, 203, 1453, 236) + node.format("Network", title, 1328, 286, 1542, 324)
+                        + node.format("TV", title, 1328, 415, 1362, 453)
+                        + node.format("Remotes & accessories", title, 1328, 928, 1611, 966))
+            if self.screen == "accessories":
+                return (node.format("Add accessory", title, 1328, 210, 1611, 248) + node.format("TWS", title, 1328, 306, 1476, 344)
+                        + (node.format("Fenda F5060X", title, 1328, 402, 1592, 440) if self.bt else ""))
+            if self.screen == "device":
+                return node.format("Rename", title, 1248, 210, 1457, 248) + node.format("Unpair", title, 1248, 306, 1393, 344)
+            if self.screen == "unpair":
+                item = "com.android.tv.settings:id/guidedactions_item_title"
+                return node.format("OK", item, 1264, 402, 1840, 440) + node.format("Cancel", item, 1264, 510, 1840, 548)
             if self.screen == "dialog":
                 return (node.format("Pair?", "com.android.tv.settings:id/title", 100, 494, 1152, 585)
                         + node.format("OK", "com.android.tv.settings:id/action_title", 1216, 515, 1258, 564))
@@ -266,8 +294,12 @@ def test_bluetooth_speaker_pairing(settings, bot, monkeypatch):
     assert dev.screen == "" and c.tv.bt_state("Fenda F5060X") == "connected"
     dev.bt = ""
     assert c.tv.pair_bt("Nope", wait=0.2) == "notfound" and dev.cmds[-1] == "input keyevent KEYCODE_BACK"
+    dev.bt = "paired"  # paired, not connected: forgotten through Settings first, then paired afresh
+    assert c.tv.pair_bt("Fenda F5060X") == "connected" and dev.screen == ""
+    assert any("MainSettings" in cmd for cmd in dev.cmds) and "input tap 1552 421" in dev.cmds
     bot.controller.tv = c.tv
     dev.bt = "paired"
-    assert "is paired: turn it on" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
+    monkeypatch.setattr(c.tv, "pair_bt", lambda name: "connected")
+    assert "Removing Fenda F5060X and pairing it again" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
     dev.bt = "connected"
     assert "already connected" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
