@@ -12,3 +12,4 @@ run_test.command
 anker_ups.db*
 .pytest_cache/
 .ruff_cache/
+tvapp/btconnect.apk*

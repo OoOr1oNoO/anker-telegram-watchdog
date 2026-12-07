@@ -23,6 +23,8 @@ from .users import ACCESS_MODES, ACTIVE_ROLES, Users, chat_name
 from . import widget_clock, widget_ios, widget_quick, widget_remote
 from .widget import widget_html
 
+SLOW = 1.5  # s: a Telegram call or an update's handling that took longer is logged
+
 if TYPE_CHECKING:
     from .schedmenu import ScheduleMenu
 
@@ -170,8 +172,12 @@ class Telegram:
 
     def _call(self, method: str, params: dict, timeout: float = 10) -> dict:
         data = urllib.parse.urlencode(params).encode()
+        started = time.time()
         with urllib.request.urlopen(f"{self.base}/{method}", data=data, timeout=timeout) as resp:
-            return json.loads(resp.read())
+            result = json.loads(resp.read())
+        if method != "getUpdates" and (took := time.time() - started) > SLOW:
+            log.warning("Slow send: %s took %.1f s", method, took)
+        return result
 
     def _send_photo(self, chat: str, png: bytes, caption: str, markup: str) -> None:
         self._upload("sendPhoto", "photo", "chart.png", "image/png", png, chat, caption, markup)
@@ -545,10 +551,17 @@ class Telegram:
                 continue
             for upd in updates:
                 offset = upd["update_id"] + 1
+                started = time.time()
                 try:
                     self._handle_update(upd, handlers)
                 except Exception:
                     log.exception("Telegram update handling failed")
+                if (took := time.time() - started) > SLOW:  # the first thing to look at on "the bot is slow"
+                    sent = (upd.get("message") or upd.get("callback_query", {}).get("message") or {}).get("date")
+                    what = (upd.get("callback_query") or {}).get("data") or next(iter(set(upd) - {"update_id"}), "")
+                    log.warning("Slow update: %s handled in %.1f s%s", what, took,
+                                f", received {started - sent:.1f} s after it was sent"
+                                if sent and "message" in upd else "")
 
     def _handle_stats(self, chat: str, action: str, stats: "Stats", L: Lang, settings: "Settings") -> str:
         tariff = settings.tariff
@@ -799,10 +812,12 @@ class Telegram:
                 if chat.startswith("-") or self._blocked(f"{chat}|remote", self.widgets_blocked):  # groups: the card
                     self._edit(msg, h.controller.render("tv", ctx), h.controller.rich("tv", ctx))
                 else:
-                    name = h.controller.tv.name or ctx.L.t("tv")
+                    tv = h.controller.tv
+                    name, state = tv.name or ctx.L.t("tv"), tv.state()
+                    reachable = state is not None  # an offline TV: no waiting for its volume / backlight
                     data = widget_remote.remote_data(float(h.controller.settings.get("tv_off_at") or 0),
-                                                     h.controller.tv.volume(), h.controller.tv.backlight(),
-                                                     h.controller.tv.state())
+                                                     tv.volume() if reachable else None,
+                                                     tv.backlight() if reachable else None, state)
                     self.send_widget(chat, lambda: (name, data), lambda L: h.controller.render("tv", ctx)[0], "remote",
                                      lambda L: h.controller.rich("tv", ctx), lambda L: h.controller.render("tv", ctx)[1])
             elif kind == "a":
@@ -826,8 +841,9 @@ class Telegram:
             self._call("answerCallbackQuery", {"callback_query_id": cb["id"], "text": toast})
 
     def _pair_bt(self, chat: str, tv, ctx: Ctx) -> str:
-        """🔊: connected already -> says so; else pairs in the background (~20 s; paired but not connected: forgets
-        it first, ~30 s) and reports."""
+        """🔊: connected already -> says so; else connects it through the BT Connect app in the background
+        (pairing it again when it forgot the TV, OK in the dialog pressed by the bot) and reports; one the app
+        does not know -> "Add accessory" on the TV, picked with the remote, OK again by the bot."""
         name, L = tv.bt, ctx.L
         state = tv.bt_state(name)
         if state is None:
@@ -835,14 +851,17 @@ class Telegram:
         if state == "connected":
             return L.t("tv_bt_on", n=name)
 
-        def pair() -> None:
-            result = tv.pair_bt(name)
-            log.info("TV Bluetooth pairing of %s by %s: %s", name, ctx.user, result)
-            self.reply(chat, lambda L: L.t({"connected": "tv_bt_ok", "paired": "tv_bt_paired",
-                                            "notfound": "tv_bt_notfound"}.get(result, "tv_bt_fail"), n=name))
-        threading.Thread(target=pair, daemon=True, name="tv-bt").start()
-        self.reply(chat, lambda L: L.t("tv_bt_restart" if state == "paired" else "tv_bt_start", n=name))
-        return "🔊 …"
+        def connect() -> None:
+            result = tv.connect_bt(name)
+            if result == "notbonded":
+                tv.add_accessory()
+                self.reply(chat, lambda L: L.t("tv_bt_pair", n=name))
+                result = tv.await_bt(name, 90)
+            log.info("TV Bluetooth connect of %s by %s: %s", name, ctx.user, result)
+            self.reply(chat, lambda L: L.t({"connected": "tv_bt_ok", "noapp": "tv_bt_noapp"}.get(result, "tv_bt_fail"),
+                                           n=name))
+        threading.Thread(target=connect, daemon=True, name="tv-bt").start()
+        return L.t("tv_bt_start", n=name)
 
     def _handle_widget_query(self, wq: dict, h: BotHandlers) -> None:
         """A button inside the status widget: light or DC 12V (admins); the answer is shown on

@@ -20,6 +20,8 @@ from .common import log
 
 STATE_TTL = 15  # s: how long a read state is reused (menus open often)
 DOWN_TTL = 15  # s: after a failed connection, do not try again sooner (the menus would wait)
+STATE_WAIT = 1.5  # s: menus wait no longer for the state (read in the background), then show the last known one
+CONNECT_TIMEOUT = 3  # s: to open the ADB connection (an offline TV over Tailscale only times out)
 TIMER_EVERY = 20  # s: how often the off timer is checked
 # the remote widget's buttons -> Android key codes
 KEYS = {"home": "HOME", "up": "DPAD_UP", "back": "BACK", "left": "DPAD_LEFT", "ok": "DPAD_CENTER",
@@ -53,17 +55,16 @@ IR_PAUSE = 0  # s between those presses: none needed, the app queues them
 # on the results BACK puts it back into the field)
 BACK_IF_KEYBOARD = "sleep 1; dumpsys input_method | grep -q mInputShown=true && input keyevent KEYCODE_BACK"
 ADB_IME = "com.android.adbkeyboard/.AdbIME"  # ADBKeyBoard: types any text (input text is ASCII only)
-# Bluetooth: Android 9's shell can neither connect nor pair (no BLUETOOTH_ADMIN), so pairing goes through the
-# TV's own "Add accessory" screen: it scans, OK on the device starts pairing, its dialog asks to confirm
+# Bluetooth: Android 9's shell can neither connect nor pair (no BLUETOOTH_ADMIN), and this TV does not reconnect
+# a paired speaker by itself: the BT Connect app (tvapp/, installed on the TV) connects it, ~1 s plus the
+# speaker's own time; a speaker that is not paired is paired by hand on the TV's "Add accessory" screen
 HOLD = "/data/local/tmp/.hold"  # a held button's files: .p its loop's pid, .c the key, .k kept alive, .r let go
+BT_CONNECT = "com.ankerups.btconnect/.Connect"
 ADD_ACCESSORY = "com.android.tv.settings/.accessories.AddAccessoryActivity"
-# unpairing has no screen of its own: Settings -> "Remotes & accessories" -> the device -> its last item ("Unpair")
-SETTINGS = "com.android.tv.settings/.MainSettings"
-ACCESSORIES = {"Пульты и аксессуары", "Remotes & accessories", "Remotes & Accessories"}
-LEAVE_SETTINGS = ("for i in 1 2 3 4 5; do dumpsys activity activities | grep -q 'mResumedActivity.*tv.settings/.MainSettings'"
-                  " || break; input keyevent KEYCODE_BACK; sleep 0.7; done")
-UI_DUMP = "rm -f /sdcard/.bt.xml; uiautomator dump /sdcard/.bt.xml >/dev/null 2>&1; cat /sdcard/.bt.xml"
-NODE = re.compile(r'<node [^>]*?text="([^"]*)" resource-id="([^"]*)"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"')
+# the TV's "Pair?" dialog (a speaker that forgot its key asks to pair again; also after "Add accessory"): its
+# OK by a tap (the remote's OK does not work there), one shell call, no screen dump
+CONFIRM_PAIRING = ("dumpsys activity activities | grep -q 'mResumedActivity.*BluetoothPairingDialog' && "
+                   "input tap 1237 539 && echo tapped")
 
 
 def _adb_connect(host: str, port: int, key: Path):
@@ -78,7 +79,7 @@ def _adb_connect(host: str, port: int, key: Path):
         os.chmod(key, 0o600)
     signer = PythonRSASigner(Path(str(key) + ".pub").read_text(), key.read_text())
     device = AdbDeviceTcp(host, port, default_transport_timeout_s=8)
-    device.connect(rsa_keys=[signer], auth_timeout_s=30)
+    device.connect(rsa_keys=[signer], transport_timeout_s=CONNECT_TIMEOUT, auth_timeout_s=30)
     return device
 
 
@@ -92,6 +93,8 @@ class Tv:
         self.device = None
         self.lock = threading.Lock()
         self.cache: tuple[float, bool | None] = (0.0, None)
+        self.reading_lock = threading.Lock()
+        self.reading: tuple[float, threading.Event] | None = None  # a background read: (started, done)
         self.down_until = 0.0
         self.ir: str | None = None  # the IR receiver's /dev/input/event*, "" when there is none
         self.bt = ""  # a Bluetooth speaker the bot pairs again (TV_BT)
@@ -134,9 +137,32 @@ class Tv:
             return None
 
     def state(self, fresh: bool = False) -> bool | None:
-        """True on, False in standby, None not reachable."""
-        if not fresh and time.time() - self.cache[0] < STATE_TTL:
+        """True on, False in standby, None not reachable. `fresh` reads it now and waits for it (power
+        toggles); menus read it in the background and wait at most STATE_WAIT from the read's start (so
+        a menu's text and card wait once), then get the last known state, or None."""
+        if fresh:
+            return self._read_state()
+        if time.time() - self.cache[0] < STATE_TTL:
             return self.cache[1]
+        with self.reading_lock:
+            reading = self.reading
+            if reading is None:
+                done = threading.Event()
+                self.reading = reading = (time.time(), done)
+                threading.Thread(target=self._read_in_background, args=(done,), daemon=True, name="tv-state").start()
+        started, done = reading
+        done.wait(max(0.0, started + STATE_WAIT - time.time()))
+        return self.cache[1]  # the last finished read's (a late read: the one before it)
+
+    def _read_in_background(self, done: threading.Event) -> None:
+        try:
+            self._read_state()
+        finally:
+            with self.reading_lock:
+                self.reading = None
+            done.set()
+
+    def _read_state(self) -> bool | None:
         out = self._shell("dumpsys power | grep mWakefulness=")
         state = None if out is None else "Awake" in out
         self.cache = (time.time(), state)
@@ -225,98 +251,44 @@ class Tv:
             return "none"
         return "connected" if f"mActiveDevice: {addr}" in out else "paired"
 
-    def _ui(self, tries: int = 1) -> list[tuple[str, str, int, int, int]]:
-        """The screen's nodes: (text, resource id, x, y of the centre, left edge). The dump fails while the
-        screen changes ("null root node"): tried again up to `tries` times."""
-        for attempt in range(tries):
-            if attempt:
-                time.sleep(1)
-            nodes = [(t, r, (int(a) + int(c)) // 2, (int(b) + int(d)) // 2, int(a))
-                     for t, r, a, b, c, d in NODE.findall(self._shell(UI_DUMP, timeout=20) or "")]
-            if nodes:
-                return nodes
-        return []
+    def _bt_app(self, name: str) -> str | None:
+        """Ask BT Connect to connect the speaker: its answer ("connecting", "connected", "pairing", "notbonded",
+        ...), "noapp" when it is not installed, None when the TV is not reachable."""
+        out = self._shell(f"am broadcast -n {BT_CONNECT} --es name {shlex.quote(name)}")
+        if out is None:
+            return None
+        m = re.search(r'data="([^"]*)"', out)
+        return m[1] if m else "noapp"
 
-    def _rows(self) -> list[str]:
-        """A settings list's rows (their titles, top to bottom; category headers are further left)."""
-        nodes = [(t, left) for t, r, _, _, left in self._ui(tries=4) if r == "android:id/title" and left >= 1240]
-        indent = max((left for _, left in nodes), default=0)
-        return [t for t, left in nodes if left == indent]
-
-    def _keys(self, keys: list[str], pause: float = 1.5) -> None:
-        self._shell("; ".join(f"input keyevent KEYCODE_{k}" for k in keys), timeout=30)
-        time.sleep(pause)
-
-    def unpair_bt(self, name: str) -> bool:
-        """Forget the speaker (this TV connects a paired speaker only when it is paired afresh) through Settings:
-        "Remotes & accessories" -> the device -> its last item -> OK. Back in the app it was in after. ~10 s."""
-        if self._shell(f"am start -S -n {SETTINGS}") is None:
-            return False
-        time.sleep(2)
-        try:
-            rows = self._rows()  # the focus is on the first row
-            row = next((i for i, t in enumerate(rows) if t in ACCESSORIES), None)
-            if row is None:
-                return False
-            self._keys(["DPAD_DOWN"] * row + ["DPAD_CENTER"])
-            rows = self._rows()  # "Add accessory", then the paired devices
-            if name not in rows:
-                return self.bt_state(name) == "none"
-            self._keys(["DPAD_DOWN"] * rows.index(name) + ["DPAD_CENTER"])
-            rows = self._rows()  # rename, unpair (the last one)
-            if not rows:
-                return False
-            self._keys(["DPAD_DOWN"] * (len(rows) - 1) + ["DPAD_CENTER"])
-            actions = [(x, y) for _, r, x, y, _ in self._ui(tries=4) if r.endswith(":id/guidedactions_item_title")]
-            if not actions:
-                return False
-            self._shell("input tap %d %d" % actions[0])  # OK (the focus is on it too: the remote's OK if the tap
-            for attempt in range(8):                       # did not close the dialog)
-                time.sleep(1)
-                if self.bt_state(name) == "none":
-                    return True
-                if attempt == 2 and any(r.endswith(":id/guidedactions_item_title") for _, r, *_ in self._ui()):
-                    self._keys(["DPAD_CENTER"], pause=0)
-            return False
-        finally:
-            self._shell(LEAVE_SETTINGS, timeout=20)
-
-    def pair_bt(self, name: str, wait: float = 30) -> str:
-        """Pair the speaker (it has to be in pairing mode) through "Add accessory": waits for it in the scan,
-        moves the focus onto it, OK, confirms the dialog. "connected" / "paired" when done, "notfound" when
-        the scan did not show it, "failed" otherwise; ~10-20 s. Paired but not connected: forgotten first (this
-        TV does not connect it again otherwise), ~10 s more."""
-        if self.state(fresh=True) is not True:
+    def connect_bt(self, name: str, wait: float = 40) -> str:
+        """Connect the speaker through the BT Connect app and wait for it to become the active audio device,
+        pressing OK in the TV's "Pair?" dialog on the way (a speaker that forgot its key pairs again, and the
+        app pairs one it remembers again): "connected", "notbonded" (the app does not know it: pair it by hand),
+        "noapp" (BT Connect is not installed), "failed" (the speaker is off or out of reach)."""
+        result = self._bt_app(name)
+        if result is None:
             return "failed"
-        if self.bt_state(name) == "paired" and not self.unpair_bt(name):
-            log.warning("TV: could not unpair %s", name)
-            return "failed"
-        if self._shell(f"am start -n {ADD_ACCESSORY}") is None:
-            return "failed"
-        deadline, titles = time.time() + wait, []
+        if result in ("connected", "noapp", "notbonded"):
+            return result
+        return self.await_bt(name, wait, "none" if result == "pairing" else "paired")
+
+    def await_bt(self, name: str, wait: float, last: str = "none") -> str:
+        """Wait for the speaker to connect: OK in a pairing dialog, and once it is paired afresh, connect it."""
+        deadline = time.time() + wait
         while time.time() < deadline:
-            time.sleep(2)
-            titles = [t for t, r, x, _, _ in self._ui() if r == "android:id/title" and x > 960]  # the found ones
-            if name in titles:
-                break
-        if name not in titles:
-            self._shell("input keyevent KEYCODE_BACK")
-            return "notfound"
-        keys = ["DPAD_UP"] * len(titles) + ["DPAD_DOWN"] * titles.index(name) + ["DPAD_CENTER"]
-        self._shell("; ".join(f"input keyevent KEYCODE_{k}" for k in keys), timeout=30)
-        for _ in range(10):  # the confirm dialog: its first action is OK (taps work there, not in the list)
             time.sleep(1.5)
-            actions = [(x, y) for _, r, x, y, _ in self._ui() if r.endswith(":id/action_title")]
-            if actions:
-                self._shell("input tap %d %d" % actions[0])
-                break
-            if self.bt_state(name) != "none":  # paired without a dialog
-                break
-        for _ in range(8):
-            time.sleep(2)
-            if (state := self.bt_state(name)) == "connected":
-                return state
-        return state if state == "paired" else "failed"
+            self._shell(CONFIRM_PAIRING)
+            state = self.bt_state(name)
+            if state == "connected":
+                return "connected"
+            if state == "paired" and last != "paired":  # bonded again: the TV does not connect it by itself
+                self._bt_app(name)
+            last = state
+        return "failed"
+
+    def add_accessory(self) -> bool:
+        """Open the TV's "Add accessory" screen (pairing by hand with the remote)."""
+        return self._shell(f"am start -n {ADD_ACCESSORY}") is not None
 
     def step_backlight(self, delta: int) -> bool:
         """Backlight up or down by delta, like step_volume."""

@@ -61,7 +61,8 @@ from .schedmenu import ScheduleMenu, alert_note, day_text
 from .schedule import Day, Schedule, hhmm, run_schedule, windows, windows_text
 from .watchdog import LoadPeaks, PowerPlan, Watchdog, battery_state
 from .extras import Extras
-from .widget import MAX_OUTPUT, widget_data
+from . import widget_ios
+from .widget import MAX_OUTPUT, labels as widget_labels, widget_data
 
 
 async def find_device(api: AnkerSolixApi, wanted_sn: str | None) -> dict:
@@ -459,7 +460,8 @@ async def run(args: argparse.Namespace) -> None:
             controller.tv.start_timer(settings)
             log.info("TV over ADB at %s:%s", controller.tv.host, controller.tv.port)
         handlers = BotHandlers(status_text, controller, stats, card=status_card)
-        siri = Api.from_env(os.environ, api_routes(controller, watchdog, snapshot, tg, schedule, extras))  # `api` is Anker's
+        siri = Api.from_env(os.environ, api_routes(controller, watchdog, snapshot, tg, schedule, extras,
+                                                  widget_info))  # `api` is Anker's
         if siri:
             siri.start()
         if schedule:
@@ -604,7 +606,7 @@ def watch_voltage(plug, stats) -> None:
 
 
 def api_routes(controller: Controller, watchdog: Watchdog, snapshot: dict, tg: Telegram,
-               schedule=None, extras=None) -> dict:
+               schedule=None, extras=None, widget_info: Callable | None = None) -> dict:
     """The routes of the Siri / Shortcuts API (api.Api): station switches, the plug, the TV, a status
     line to read out. ?lang=uk|ru|en... picks the language (the bot's default otherwise)."""
     def ctx(q: dict) -> Ctx:
@@ -646,7 +648,18 @@ def api_routes(controller: Controller, watchdog: Watchdog, snapshot: dict, tg: T
             parts.append(L.t("api_alert"))
         return ". ".join(p[0].upper() + p[1:] for p in parts) + "."
 
-    routes = {"status": status, "12v/on": station("dc", "1"), "12v/off": station("dc", "0"),
+    def widget(q: dict) -> str:
+        """JSON for the home-screen widget (ios/anker-widget.js in Scriptable): the status widget's data,
+        `n` the station's name, `L` its texts in ?lang, `bot` the bot's username (a tap opens it)."""
+        L = ctx(q).L
+        texts = widget_labels(L) | widget_ios.labels(L) | {
+            "input": L.t("w_input"), "load": L.t("w_load"), "plug": L.t("plug"), "tomorrow": L.t("w_tomorrow"),
+            "wait": L.t("no_data_yet")}
+        info = widget_info() if widget_info else None
+        data = {"n": info[0]} | json.loads(info[1]) if info else {}
+        return json.dumps(data | {"L": texts, "bot": tg.username}, ensure_ascii=False, separators=(",", ":"))
+
+    routes = {"status": status, "widget": widget, "12v/on": station("dc", "1"), "12v/off": station("dc", "0"),
               "light/on": station("light", "3"), "light/off": station("light", "0")}
     if controller.plug:
         routes |= {"plug/on": lambda q: done(q, controller.plug.send(switch_1=True)),

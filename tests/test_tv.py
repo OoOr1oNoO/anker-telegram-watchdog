@@ -1,6 +1,7 @@
 """The Android TV over ADB: on, off, the off timer and its menu."""
 
 import json
+import threading
 import time
 
 from ankerups.i18n import lang
@@ -16,7 +17,8 @@ class FakeTv:
     def __init__(self):
         self.awake, self.cmds, self.fail, self.vol, self.bl = True, [], False, 29, 30
         self.packages, self.ir = "", ""
-        self.bt, self.screen = "", ""  # bluetooth: "", "paired", "connected"; screen: "", "scan", "dialog"
+        self.bt, self.screen = "", ""  # bluetooth: "", "paired", "connected"; screen: "", "add"
+        self.app = "works"  # BT Connect: "works", "off" (the speaker does not come), "" (not installed)
 
     def shell(self, cmd, read_timeout_s=None):
         if self.fail:
@@ -37,50 +39,22 @@ class FakeTv:
             active = "00:11:22:33:44:55" if self.bt == "connected" else "null"
             return "    00:11:22:33:44:66 [  LE  ] Xiaomi RC\n" + bonded + f"  mActiveDevice: {active}\n"
         if "AddAccessoryActivity" in cmd:
-            self.screen = "scan"
+            self.screen = "add"
             return "Starting: Intent\n"
-        if "MainSettings" in cmd and cmd.startswith("am start"):
-            self.screen = "settings"
-            return "Starting: Intent\n"
-        if cmd.startswith("for i in") and "MainSettings" in cmd:  # back out of Settings
-            self.screen = ""
-            return ""
-        if cmd.startswith("input keyevent") and self.screen in ("settings", "accessories", "device"):
-            downs, center = cmd.count("DPAD_DOWN"), "DPAD_CENTER" in cmd
-            nxt = {("settings", 2): "accessories", ("accessories", 2): "device", ("device", 1): "unpair"}
-            if center:
-                self.screen = nxt.get((self.screen, downs), "wrong")
-            return ""
-        if cmd == "input tap 1552 421" and self.screen == "unpair":
-            self.screen, self.bt = "device", ""
-            return ""
-        if "uiautomator" in cmd:
-            node = '<node index="0" text="{}" resource-id="{}" class="x" bounds="[{},{}][{},{}]" />'
-            if self.screen == "scan":
-                return (node.format("Searching…", "android:id/title", 432, 385, 1024, 476)
-                        + node.format("TWS", "android:id/title", 1280, 28, 1460, 66)
-                        + node.format("Fenda F5060X", "android:id/title", 1280, 157, 1460, 195))
-            title = "android:id/title"
-            if self.screen == "settings":
-                return (node.format("General", title, 1248, 203, 1453, 236) + node.format("Network", title, 1328, 286, 1542, 324)
-                        + node.format("TV", title, 1328, 415, 1362, 453)
-                        + node.format("Remotes & accessories", title, 1328, 928, 1611, 966))
-            if self.screen == "accessories":
-                return (node.format("Add accessory", title, 1328, 210, 1611, 248) + node.format("TWS", title, 1328, 306, 1476, 344)
-                        + (node.format("Fenda F5060X", title, 1328, 402, 1592, 440) if self.bt else ""))
-            if self.screen == "device":
-                return node.format("Rename", title, 1248, 210, 1457, 248) + node.format("Unpair", title, 1248, 306, 1393, 344)
-            if self.screen == "unpair":
-                item = "com.android.tv.settings:id/guidedactions_item_title"
-                return node.format("OK", item, 1264, 402, 1840, 440) + node.format("Cancel", item, 1264, 510, 1840, 548)
-            if self.screen == "dialog":
-                return (node.format("Pair?", "com.android.tv.settings:id/title", 100, 494, 1152, 585)
-                        + node.format("OK", "com.android.tv.settings:id/action_title", 1216, 515, 1258, 564))
-            return ""
-        if "DPAD_CENTER" in cmd and self.screen == "scan" and cmd.count("DPAD_DOWN") == 1:
-            self.screen = "dialog"
-        if cmd == "input tap 1237 539" and self.screen == "dialog":
-            self.screen, self.bt = "", "connected"
+        if "btconnect" in cmd:  # the BT Connect app; app "" = not installed
+            if not self.app:
+                return "Broadcasting: Intent\nBroadcast completed: result=0\n"
+            if not self.bt and self.app == "repair":  # remembered: bonding, the TV asks to confirm
+                self.screen = "pairing"
+                return 'Broadcast completed: result=1, data="pairing"\n'
+            data = {"": "notbonded", "connected": "connected"}.get(self.bt, "connecting")
+            if self.bt == "paired" and self.app == "works":
+                self.bt = "connected"
+            return f'Broadcasting: Intent\nBroadcast completed: result=1, data="{data}"\n'
+        if "BluetoothPairingDialog" in cmd:
+            if self.screen == "pairing":
+                self.screen, self.bt, self.app = "", "paired", "works"
+                return "tapped\n"
             return ""
         if cmd.startswith("getevent"):
             return self.ir
@@ -284,22 +258,54 @@ def test_hdrezka_search_with_the_remotes_arrows(settings):
     assert cmds[-1].startswith("ime set com.google.android.inputmethod.latin/")
 
 
-def test_bluetooth_speaker_pairing(settings, bot, monkeypatch):
+def test_bluetooth_speaker_connect(settings, bot, monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda s: None)
     c, dev, ctx = make(settings)
     assert '"a:tv:bt"' not in c.render("tv", ctx)[1]  # no TV_BT: no button
     c.tv.bt = "Fenda F5060X"
     assert '"a:tv:bt"' in c.render("tv", ctx)[1]
-    assert c.tv.bt_state("Fenda F5060X") == "none" and c.tv.pair_bt("Fenda F5060X") == "connected"
-    assert dev.screen == "" and c.tv.bt_state("Fenda F5060X") == "connected"
-    dev.bt = ""
-    assert c.tv.pair_bt("Nope", wait=0.2) == "notfound" and dev.cmds[-1] == "input keyevent KEYCODE_BACK"
-    dev.bt = "paired"  # paired, not connected: forgotten through Settings first, then paired afresh
-    assert c.tv.pair_bt("Fenda F5060X") == "connected" and dev.screen == ""
-    assert any("MainSettings" in cmd for cmd in dev.cmds) and "input tap 1552 421" in dev.cmds
+    dev.bt = "paired"  # paired, not connected: BT Connect connects it
+    assert c.tv.bt_state("Fenda F5060X") == "paired" and c.tv.connect_bt("Fenda F5060X") == "connected"
+    assert any("am broadcast -n com.ankerups.btconnect/.Connect --es name 'Fenda F5060X'" in x for x in dev.cmds)
+    dev.bt, dev.app = "paired", "off"  # the speaker is off: it does not come
+    assert c.tv.connect_bt("Fenda F5060X", wait=0.01) == "failed"
+    dev.app = ""
+    assert c.tv.connect_bt("Fenda F5060X") == "noapp"
+    dev.bt, dev.app = "", "repair"  # forgot the TV, remembered by the app: paired again, OK tapped, connected
+    assert c.tv.connect_bt("Fenda F5060X") == "connected" and any("input tap 1237 539" in x for x in dev.cmds)
+    dev.bt, dev.app = "", "works"
+    assert c.tv.connect_bt("Fenda F5060X") == "notbonded"
     bot.controller.tv = c.tv
+    monkeypatch.setattr(c.tv, "await_bt", lambda name, wait, last="none": "failed")
+    assert "Connecting Fenda F5060X" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
+    for t in threading.enumerate():
+        if t.name == "tv-bt":
+            t.join(5)
+    assert dev.screen == "add"  # not known to the app: "Add accessory", paired by hand
     dev.bt = "paired"
-    monkeypatch.setattr(c.tv, "pair_bt", lambda name: "connected")
-    assert "Removing Fenda F5060X and pairing it again" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
+    assert "Connecting Fenda F5060X" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
     dev.bt = "connected"
     assert "already connected" in json.dumps(bot.press(bot.ADMIN, "a:tv:bt"))
+
+def test_menus_do_not_wait_for_a_slow_tv(settings, monkeypatch):
+    """An offline TV over Tailscale only times out: menus wait STATE_WAIT at most (once for one read), then show
+    the last finished read; the read itself goes on in the background."""
+    import ankerups.tv as tvmod
+    monkeypatch.setattr(tvmod, "STATE_WAIT", 0.2)
+    c, dev, ctx = make(settings)
+    assert c.tv.state() is True  # a quick TV: the menu gets the answer
+    gate = threading.Event()
+    slow = dev.shell
+
+    def shell(cmd, read_timeout_s=None):
+        gate.wait(5)
+        return slow(cmd, read_timeout_s)
+    dev.shell = shell
+    dev.awake = False
+    c.tv.cache = (0.0, True)
+    started = time.time()
+    assert c.tv.state() is True and c.tv.state() is True  # late: the last known state, one wait for both
+    assert time.time() - started < 0.5
+    gate.set()
+    c.tv.reading and c.tv.reading[1].wait(2)
+    assert c.tv.state() is False
